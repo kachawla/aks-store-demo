@@ -32,6 +32,11 @@ on:
         description: 'Name of the application or environment to delete'
         type: string
         required: true
+      expected_provider:
+        description: 'Expected provider for a guarded Azure delete (leave empty for Canvas)'
+        type: string
+        required: false
+        default: ''
 
 permissions:
   id-token: write
@@ -72,6 +77,19 @@ jobs:
       RADIUS_STATE_REGISTRY: ${{ vars.RADIUS_STATE_REGISTRY }}
       RADIUS_STATE_ARCHIVE: ${{ vars.RADIUS_STATE_ARCHIVE }}
     steps:
+      - name: Recheck approved Azure provider
+        env:
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          EXPECTED_PROVIDER: ${{ inputs.expected_provider }}
+        run: |
+          if [ -n "$EXPECTED_PROVIDER" ]; then
+            if [ "$EXPECTED_PROVIDER" != azure ] || [ -z "$AZURE_CLIENT_ID" ] || [ -n "$AWS_ROLE_ARN" ]; then
+              echo "The GitHub Environment does not match the approved Azure provider." >&2
+              exit 1
+            fi
+          fi
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
 
@@ -109,18 +127,26 @@ jobs:
           # Pass environment-controlled values through the environment rather
           # than interpolating them into the shell source, so a crafted value
           # cannot execute commands in this OIDC + write job.
-          AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          #
+          # The resource group here is the one the cluster lives in, which is
+          # not AZURE_RESOURCE_GROUP: that one is where the application's
+          # resources are created, and the two are allowed to differ. Falls back
+          # to it for environments created before AZURE_AKS_RESOURCE_GROUP was
+          # recorded.
+          AZURE_AKS_RESOURCE_GROUP: ${{ vars.AZURE_AKS_RESOURCE_GROUP || vars.AZURE_RESOURCE_GROUP }}
           AZURE_AKS_CLUSTER_NAME: ${{ vars.AZURE_AKS_CLUSTER_NAME }}
           AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
         run: |
           az aks get-credentials \
-            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --resource-group "$AZURE_AKS_RESOURCE_GROUP" \
             --name "$AZURE_AKS_CLUSTER_NAME" \
             --subscription "$AZURE_SUBSCRIPTION_ID" \
             --file "$RADIUS_TARGET_KUBECONFIG"
 
       - name: Set up control plane
-        uses: radius-project/ai-extensions/.github/extension/actions/setup-control-plane@a1ac28429cbc278d3ba3c6189526546bf87a271a
+        uses: radius-project/ai-extensions/.github/extension/actions/setup-control-plane@13c1549120156663cbc25e7a2e7fe6a12fc1261a
+        with:
+          release-override: ${{ vars.RADIUS_RELEASE_OVERRIDE }}
 
       - name: Project cloud OIDC tokens into Radius pods
         env:
@@ -180,7 +206,7 @@ jobs:
 
       - name: Restore Radius state
         id: restore-state
-        uses: radius-project/ai-extensions/.github/extension/actions/restore-state@a1ac28429cbc278d3ba3c6189526546bf87a271a
+        uses: radius-project/ai-extensions/.github/extension/actions/restore-state@13c1549120156663cbc25e7a2e7fe6a12fc1261a
         with:
           namespace: ${{ vars.KUBERNETES_NAMESPACE || 'default' }}
 
@@ -202,9 +228,9 @@ jobs:
       # ai-extensions-owned safety guard (issue #303), split into two steps so a
       # listing failure cannot be mistaken for "no applications". This "List
       # applications" step must FAIL CLOSED: if `rad application list` errors
-      # (auth, state restore, control-plane) or returns anything other than a
-      # JSON array, we exit non-zero here instead of treating it as an empty
-      # environment. This step is deliberately NOT the named guard step, so the
+      # (auth, state restore, control-plane) or returns anything other than one
+      # JSON array or null, we exit non-zero here. Radius 0.62 returns null for
+      # an empty list. This step is deliberately NOT the named guard step, so the
       # canvas extension classifies a listing failure as a generic (retryable)
       # delete failure rather than "applications still deployed".
       - name: List applications in the environment
@@ -222,8 +248,14 @@ jobs:
             echo "::error::Could not list applications in environment '${RESOURCE_NAME}'. Refusing to delete the environment so a live application is not orphaned; check Radius connectivity and retry."
             exit 1
           fi
-          if ! printf '%s' "$apps_json" | jq -e 'type == "array"' >/dev/null 2>&1; then
-            echo "::error::'rad application list' did not return a JSON array for environment '${RESOURCE_NAME}'. Refusing to delete the environment; check Radius connectivity and retry."
+          if ! apps_json="$(printf '%s' "$apps_json" | jq -sce '
+            if length != 1 then error("expected one JSON document")
+            elif .[0] == null then []
+            elif (.[0] | type) == "array" then .[0]
+            else error("expected an array or null")
+            end
+          ')"; then
+            echo "::error::'rad application list' did not return one JSON array or null for environment '${RESOURCE_NAME}'. Refusing to delete the environment; check Radius connectivity and retry."
             exit 1
           fi
           app_count="$(printf '%s' "$apps_json" | jq 'length')"
@@ -242,6 +274,16 @@ jobs:
             echo "${delimiter}"
           } >> "$GITHUB_OUTPUT"
           echo "Found ${app_count} application(s) in environment '${RESOURCE_NAME}'."
+
+      - name: Validate application inventory
+        if: ${{ inputs.resource_type == 'environment' }}
+        env:
+          APP_COUNT: ${{ steps.list_apps.outputs.app_count }}
+        run: |
+          if [[ ! "${APP_COUNT:-}" =~ ^(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::No valid application count was produced. Refusing to delete the environment."
+            exit 1
+          fi
 
       # The restored state is per-environment, so any application listed above is
       # deployed to the environment being deleted. Deleting the environment out
@@ -263,21 +305,20 @@ jobs:
           APP_NAMES: ${{ steps.list_apps.outputs.app_names }}
         run: |
           set -euo pipefail
-          app_count="${APP_COUNT:-0}"
-          if [ "${app_count}" -gt 0 ]; then
-            echo "::error::Environment '${RESOURCE_NAME}' still has ${app_count} deployed application(s): ${APP_NAMES}. Delete the application(s) first, then delete the environment."
+          if [[ "${APP_COUNT:-}" != 0 ]]; then
+            echo "::error::Environment '${RESOURCE_NAME}' still has ${APP_COUNT} deployed application(s): ${APP_NAMES}. Delete the application(s) first, then delete the environment."
             exit 1
           fi
           echo "✅ No applications are deployed to environment '${RESOURCE_NAME}'; safe to delete."
 
       - name: Delete Radius resource
-        uses: radius-project/ai-extensions/.github/extension/actions/delete-resource@a1ac28429cbc278d3ba3c6189526546bf87a271a
+        uses: radius-project/ai-extensions/.github/extension/actions/delete-resource@13c1549120156663cbc25e7a2e7fe6a12fc1261a
         with:
           resource-type: ${{ inputs.resource_type }}
           name: ${{ inputs.name }}
 
       - name: Teardown
         if: always()
-        uses: radius-project/ai-extensions/.github/extension/actions/teardown@a1ac28429cbc278d3ba3c6189526546bf87a271a
+        uses: radius-project/ai-extensions/.github/extension/actions/teardown@13c1549120156663cbc25e7a2e7fe6a12fc1261a
         with:
           state-restored: ${{ steps.restore-state.outputs.state-restored }}
