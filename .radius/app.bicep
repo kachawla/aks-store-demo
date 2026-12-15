@@ -5,10 +5,54 @@ param environment string
 @secure()
 param mongoDbPassword string
 
+@secure()
+param rabbitMqPassword string
+
+@secure()
+param registryUsername string
+
+@secure()
+param registryPassword string
+
+var rabbitMqUsername = 'myadmin'
+
 resource aksStoreDemoApp 'Radius.Core/applications@2025-08-01-preview' = {
   name: 'aks-store-demo'
   properties: {
     environment: environment
+  }
+}
+
+// Do not change this name. The deploy workflow configures the containerImages Recipe to read it.
+resource registryCreds 'Radius.Security/secrets@2025-08-01-preview' = {
+  name: 'radius-ghcr-registry-creds'
+  properties: {
+    environment: environment
+    application: aksStoreDemoApp.id
+    codeReference: '.radius/app.bicep'
+    data: {
+      username: {
+        value: registryUsername
+      }
+      password: {
+        value: registryPassword
+      }
+    }
+  }
+}
+
+// The broker password. The AWS Recipe reads its password key.
+resource rabbitMqCredentials 'Radius.Security/secrets@2025-08-01-preview' = {
+  name: 'rabbitmq-credentials'
+  properties: {
+    environment: environment
+    application: aksStoreDemoApp.id
+    codeReference: 'src/order-service/plugins/messagequeue.js#L30'
+    data: {
+      password: {
+        value: rabbitMqPassword
+      }
+    }
   }
 }
 
@@ -20,6 +64,8 @@ resource rabbitMqQueue 'Radius.Messaging/rabbitMQ@2025-08-01-preview' = {
     application: aksStoreDemoApp.id
     codeReference: 'src/order-service/plugins/messagequeue.js#L26'
     queue: 'orders'
+    username: rabbitMqUsername
+    password: rabbitMqCredentials.id
   }
 }
 
@@ -59,8 +105,14 @@ resource orderImage 'Radius.Compute/containerImages@2025-08-01-preview' = {
     codeReference: 'src/order-service/Dockerfile#L1'
     build: {
       source: 'git::https://github.com/kachawla/aks-store-demo.git//src/order-service?ref=15755ec3d15344216a9b124a058a9dc677ee6eac'
+      platforms: [
+        'linux/amd64'
+      ]
     }
   }
+  dependsOn: [
+    registryCreds
+  ]
 }
 
 // The store-front and store-admin images proxy to http://order-service:3000,
@@ -79,12 +131,52 @@ resource orderContainer 'Radius.Compute/containers@2025-08-01-preview' = {
             containerPort: 3000
           }
         }
+        env: {
+          ORDER_QUEUE_HOSTNAME: {
+            value: rabbitMqQueue.properties.host
+          }
+          ORDER_QUEUE_PORT: {
+            value: string(rabbitMqQueue.properties.port)
+          }
+          ORDER_QUEUE_USERNAME: {
+            value: rabbitMqUsername
+          }
+          ORDER_QUEUE_PASSWORD: {
+            valueFrom: {
+              secretKeyRef: {
+                secretName: rabbitMqCredentials.name
+                key: 'password'
+              }
+            }
+          }
+          ORDER_QUEUE_NAME: {
+            value: rabbitMqQueue.properties.queue
+          }
+          FASTIFY_ADDRESS: {
+            value: '0.0.0.0'
+          }
+        }
+        readinessProbe: {
+          httpGet: {
+            path: '/health'
+            port: 3000
+          }
+          failureThreshold: 3
+          initialDelaySeconds: 3
+          periodSeconds: 5
+        }
+        livenessProbe: {
+          httpGet: {
+            path: '/health'
+            port: 3000
+          }
+          failureThreshold: 5
+          initialDelaySeconds: 3
+          periodSeconds: 3
+        }
       }
     }
   }
-  dependsOn: [
-    rabbitMqQueue
-  ]
 }
 
 resource makelineImage 'Radius.Compute/containerImages@2025-08-01-preview' = {
@@ -95,8 +187,14 @@ resource makelineImage 'Radius.Compute/containerImages@2025-08-01-preview' = {
     codeReference: 'src/makeline-service/Dockerfile#L1'
     build: {
       source: 'git::https://github.com/kachawla/aks-store-demo.git//src/makeline-service?ref=15755ec3d15344216a9b124a058a9dc677ee6eac'
+      platforms: [
+        'linux/amd64'
+      ]
     }
   }
+  dependsOn: [
+    registryCreds
+  ]
 }
 
 // store-admin proxies to http://makeline-service:3001.
@@ -114,13 +212,71 @@ resource makelineContainer 'Radius.Compute/containers@2025-08-01-preview' = {
             containerPort: 3001
           }
         }
+        env: {
+          ORDER_QUEUE_URI: {
+            value: 'amqps://${rabbitMqQueue.properties.host}:${string(rabbitMqQueue.properties.port)}'
+          }
+          ORDER_QUEUE_USERNAME: {
+            value: rabbitMqUsername
+          }
+          ORDER_QUEUE_PASSWORD: {
+            valueFrom: {
+              secretKeyRef: {
+                secretName: rabbitMqCredentials.name
+                key: 'password'
+              }
+            }
+          }
+          ORDER_QUEUE_NAME: {
+            value: rabbitMqQueue.properties.queue
+          }
+          ORDER_DB_URI: {
+            value: '$(CONNECTION_DOCUMENTDB_CONNECTIONSTRING)&tlsCAFile=/etc/ssl/rds/mongodb/ca.pem'
+          }
+          ORDER_DB_NAME: {
+            value: mongoDb.properties.database
+          }
+          ORDER_DB_COLLECTION_NAME: {
+            value: 'orders'
+          }
+        }
+        volumeMounts: [
+          {
+            volumeName: 'mongoDbCa'
+            mountPath: '/etc/ssl/rds/mongodb'
+          }
+        ]
+        readinessProbe: {
+          httpGet: {
+            path: '/health'
+            port: 3001
+          }
+          failureThreshold: 3
+          initialDelaySeconds: 3
+          periodSeconds: 5
+        }
+        livenessProbe: {
+          httpGet: {
+            path: '/liveness'
+            port: 3001
+          }
+          failureThreshold: 5
+          initialDelaySeconds: 3
+          periodSeconds: 3
+        }
+      }
+    }
+    connections: {
+      documentdb: {
+        source: mongoDb.id
+      }
+    }
+    volumes: {
+      mongoDbCa: {
+        secretName: '${length(mongoDb.name) <= 43 && mongoDb.name == toLower(mongoDb.name) ? mongoDb.name : '${toLower(take(mongoDb.name, 29))}-${uniqueString(mongoDb.name)}'}-mongodb-rds-ca'
       }
     }
   }
-  dependsOn: [
-    rabbitMqQueue
-    mongoDb
-  ]
 }
 
 resource productImage 'Radius.Compute/containerImages@2025-08-01-preview' = {
@@ -131,8 +287,14 @@ resource productImage 'Radius.Compute/containerImages@2025-08-01-preview' = {
     codeReference: 'src/product-service/Dockerfile#L1'
     build: {
       source: 'git::https://github.com/kachawla/aks-store-demo.git//src/product-service?ref=15755ec3d15344216a9b124a058a9dc677ee6eac'
+      platforms: [
+        'linux/amd64'
+      ]
     }
   }
+  dependsOn: [
+    registryCreds
+  ]
 }
 
 // store-front and store-admin proxy to http://product-service:3002.
@@ -150,6 +312,24 @@ resource productContainer 'Radius.Compute/containers@2025-08-01-preview' = {
             containerPort: 3002
           }
         }
+        readinessProbe: {
+          httpGet: {
+            path: '/health'
+            port: 3002
+          }
+          failureThreshold: 3
+          initialDelaySeconds: 3
+          periodSeconds: 5
+        }
+        livenessProbe: {
+          httpGet: {
+            path: '/health'
+            port: 3002
+          }
+          failureThreshold: 5
+          initialDelaySeconds: 3
+          periodSeconds: 3
+        }
       }
     }
   }
@@ -163,8 +343,14 @@ resource storeFrontImage 'Radius.Compute/containerImages@2025-08-01-preview' = {
     codeReference: 'src/store-front/Dockerfile#L1'
     build: {
       source: 'git::https://github.com/kachawla/aks-store-demo.git//src/store-front?ref=15755ec3d15344216a9b124a058a9dc677ee6eac'
+      platforms: [
+        'linux/amd64'
+      ]
     }
   }
+  dependsOn: [
+    registryCreds
+  ]
 }
 
 resource storeFrontContainer 'Radius.Compute/containers@2025-08-01-preview' = {
@@ -180,6 +366,24 @@ resource storeFrontContainer 'Radius.Compute/containers@2025-08-01-preview' = {
           http: {
             containerPort: 8080
           }
+        }
+        readinessProbe: {
+          httpGet: {
+            path: '/health'
+            port: 8080
+          }
+          failureThreshold: 3
+          initialDelaySeconds: 3
+          periodSeconds: 5
+        }
+        livenessProbe: {
+          httpGet: {
+            path: '/health'
+            port: 8080
+          }
+          failureThreshold: 5
+          initialDelaySeconds: 3
+          periodSeconds: 3
         }
       }
     }
@@ -198,8 +402,14 @@ resource storeAdminImage 'Radius.Compute/containerImages@2025-08-01-preview' = {
     codeReference: 'src/store-admin/Dockerfile#L1'
     build: {
       source: 'git::https://github.com/kachawla/aks-store-demo.git//src/store-admin?ref=15755ec3d15344216a9b124a058a9dc677ee6eac'
+      platforms: [
+        'linux/amd64'
+      ]
     }
   }
+  dependsOn: [
+    registryCreds
+  ]
 }
 
 resource storeAdminContainer 'Radius.Compute/containers@2025-08-01-preview' = {
@@ -215,6 +425,24 @@ resource storeAdminContainer 'Radius.Compute/containers@2025-08-01-preview' = {
           http: {
             containerPort: 8081
           }
+        }
+        readinessProbe: {
+          httpGet: {
+            path: '/health'
+            port: 8081
+          }
+          failureThreshold: 3
+          initialDelaySeconds: 3
+          periodSeconds: 5
+        }
+        livenessProbe: {
+          httpGet: {
+            path: '/health'
+            port: 8081
+          }
+          failureThreshold: 5
+          initialDelaySeconds: 3
+          periodSeconds: 3
         }
       }
     }
