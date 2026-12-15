@@ -26,8 +26,20 @@ on:
         description: 'Name of the application or environment to delete'
         type: string
         required: true
+      approved_deployment_id:
+        type: string
+        required: false
+      approved_run_id:
+        type: string
+        required: false
+      approved_run_attempt:
+        type: string
+        required: false
+      approved_force_proof:
+        type: string
+        required: false
       force:
-        description: 'Force the delete even if resources are stuck in a non-terminal state (may orphan external resources)'
+        description: 'Force the delete past a resource stuck in a non-terminal state or a failed recipe deployment Radius cannot inventory (may orphan external resources)'
         type: boolean
         required: false
         default: false
@@ -40,6 +52,8 @@ permissions:
   # its last deployment, so the canvas Deployed graph does not keep rendering a
   # deployment that no longer exists.
   actions: write
+  checks: read
+  deployments: read
 
 concurrency:
   group: radius-routes-gateway-${{ github.repository }}
@@ -68,6 +82,28 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Refuse changed guarded provider
+        if: ${{ (inputs.approved_deployment_id != '' || inputs.approved_run_id != '') && vars.AZURE_CLIENT_ID == '' }}
+        run: |
+          echo '::error::The selected environment is no longer configured for Azure.'
+          exit 1
+
+      - name: Validate declared application identity
+        id: identity
+        if: ${{ inputs.resource_type == 'application' }}
+        uses: radius-project/ai-extensions/.github/extension/actions/validate-deployment-identity@13c1549120156663cbc25e7a2e7fe6a12fc1261a
+        with:
+          kind: delete
+          application: ${{ inputs.name }}
+          app-file: ''
+          environment: ${{ inputs.environment }}
+          approved-deployment-id: ${{ inputs.approved_deployment_id }}
+          approved-run-id: ${{ inputs.approved_run_id }}
+          approved-run-attempt: ${{ inputs.approved_run_attempt }}
+          approved-force-proof: ${{ inputs.approved_force_proof }}
+          force-delete: ${{ inputs.force }}
+          github-token: ${{ github.token }}
 
       - name: Azure Login (OIDC)
         if: ${{ vars.AZURE_CLIENT_ID != '' }}
@@ -102,23 +138,43 @@ jobs:
 
       - name: Connect to AKS cluster
         if: ${{ vars.AZURE_AKS_CLUSTER_NAME != '' }}
+        env:
+          # Pass environment-controlled values through the environment rather
+          # than interpolating them into the shell source, so a crafted value
+          # cannot execute commands in this OIDC + write job.
+          #
+          # The resource group here is the one the cluster lives in, which is
+          # not AZURE_RESOURCE_GROUP: that one is where the application's
+          # resources are created, and the two are allowed to differ. Falls back
+          # to it for environments created before AZURE_AKS_RESOURCE_GROUP was
+          # recorded.
+          AZURE_AKS_RESOURCE_GROUP: ${{ vars.AZURE_AKS_RESOURCE_GROUP || vars.AZURE_RESOURCE_GROUP }}
+          AZURE_AKS_CLUSTER_NAME: ${{ vars.AZURE_AKS_CLUSTER_NAME }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
         run: |
           az aks get-credentials \
-            --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
-            --name "${{ vars.AZURE_AKS_CLUSTER_NAME }}" \
-            --subscription "${{ vars.AZURE_SUBSCRIPTION_ID }}" \
+            --resource-group "$AZURE_AKS_RESOURCE_GROUP" \
+            --name "$AZURE_AKS_CLUSTER_NAME" \
+            --subscription "$AZURE_SUBSCRIPTION_ID" \
             --file "$RADIUS_TARGET_KUBECONFIG"
 
       - name: Set up control plane
-        uses: radius-project/ai-extensions/.github/extension/actions/setup-control-plane@a1ac28429cbc278d3ba3c6189526546bf87a271a
+        uses: radius-project/ai-extensions/.github/extension/actions/setup-control-plane@13c1549120156663cbc25e7a2e7fe6a12fc1261a
+        with:
+          release-override: ${{ vars.RADIUS_RELEASE_OVERRIDE }}
 
       - name: Project cloud OIDC tokens into Radius pods
+        env:
+          # Read from the environment rather than interpolated into the shell
+          # source, so a crafted value cannot execute commands in this
+          # OIDC + write job.
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
         run: |
           # Mint GitHub OIDC tokens and mount them where Radius expects them, so the
           # recipe deletes triggered by the delete can authenticate to Azure exactly
           # as the deploy workflow does. GitHub Actions is already a trusted OIDC
           # issuer for Azure via the AAD federated credential.
-          if [ -n "${{ vars.AZURE_CLIENT_ID }}" ]; then
+          if [ -n "$AZURE_CLIENT_ID" ]; then
             echo "Projecting Azure OIDC token..."
             AZ_TOKEN=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
               "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange" | jq -r '.value')
@@ -168,24 +224,30 @@ jobs:
 
       - name: Restore Radius state
         id: restore-state
-        uses: radius-project/ai-extensions/.github/extension/actions/restore-state@a1ac28429cbc278d3ba3c6189526546bf87a271a
+        uses: radius-project/ai-extensions/.github/extension/actions/restore-state@13c1549120156663cbc25e7a2e7fe6a12fc1261a
         with:
           namespace: ${{ vars.KUBERNETES_NAMESPACE || 'default' }}
 
       - name: Register cloud credentials with Radius
+        env:
+          # Read from the environment rather than interpolated into the shell
+          # source, so a crafted value cannot execute commands in this
+          # OIDC + write job.
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
         run: |
           # Register the Azure identity so the recipe deletes can authenticate,
           # reading the projected OIDC token at runtime.
-          if [ -n "${{ vars.AZURE_CLIENT_ID }}" ]; then
+          if [ -n "$AZURE_CLIENT_ID" ]; then
             echo "Registering Azure workload identity credential..."
             rad credential register azure wi \
-              --client-id "${{ vars.AZURE_CLIENT_ID }}" \
-              --tenant-id "${{ vars.AZURE_TENANT_ID }}"
+              --client-id "$AZURE_CLIENT_ID" \
+              --tenant-id "$AZURE_TENANT_ID"
           fi
           echo "✅ Cloud credentials registered with Radius."
 
       - name: Delete Radius resource
-        uses: radius-project/ai-extensions/.github/extension/actions/delete-resource@a1ac28429cbc278d3ba3c6189526546bf87a271a
+        uses: radius-project/ai-extensions/.github/extension/actions/delete-resource@13c1549120156663cbc25e7a2e7fe6a12fc1261a
         with:
           resource-type: ${{ inputs.resource_type }}
           name: ${{ inputs.name }}
@@ -194,7 +256,7 @@ jobs:
 
       - name: Discard the deleted application's deployed graph
         if: ${{ inputs.resource_type == 'application' }}
-        uses: radius-project/ai-extensions/.github/extension/actions/discard-deploy-status@a1ac28429cbc278d3ba3c6189526546bf87a271a
+        uses: radius-project/ai-extensions/.github/extension/actions/discard-deploy-status@13c1549120156663cbc25e7a2e7fe6a12fc1261a
         with:
           environment: ${{ inputs.environment }}
           application: ${{ inputs.name }}
@@ -202,7 +264,7 @@ jobs:
 
       - name: Clean up unused routes Gateway infrastructure
         if: ${{ inputs.resource_type == 'application' }}
-        uses: radius-project/ai-extensions/.github/extension/actions/manage-routes-gateway@a1ac28429cbc278d3ba3c6189526546bf87a271a
+        uses: radius-project/ai-extensions/.github/extension/actions/manage-routes-gateway@13c1549120156663cbc25e7a2e7fe6a12fc1261a
         with:
           mode: cleanup
           target-kubeconfig: ${{ env.RADIUS_TARGET_KUBECONFIG }}
@@ -214,7 +276,7 @@ jobs:
           exposure: ${{ vars.RADIUS_ROUTES_EXPOSURE }}
 
       - name: Teardown
-        if: always()
-        uses: radius-project/ai-extensions/.github/extension/actions/teardown@a1ac28429cbc278d3ba3c6189526546bf87a271a
+        if: ${{ always() && (inputs.resource_type != 'application' || steps.identity.outcome == 'success') }}
+        uses: radius-project/ai-extensions/.github/extension/actions/teardown@13c1549120156663cbc25e7a2e7fe6a12fc1261a
         with:
           state-restored: ${{ steps.restore-state.outputs.state-restored }}
